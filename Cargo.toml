@@ -1,0 +1,20 @@
+[package]
+name = "unwait"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Run any command without the waiting. Skips sleeps, timeouts and timers in any program, in any language."
+license = "MIT"
+repository = "https://github.com/shubhonism/unwait"
+keywords = ["testing", "sleep", "time", "ptrace", "cli"]
+categories = ["command-line-utilities", "development-tools::testing"]
+exclude = ["/.github", "/docs/launch", "/assets"]
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
