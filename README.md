@@ -17,7 +17,7 @@ chmod +x unwait
 ```
 
 ```
-unwait: 4.2ms instead of 24h00m, skipped 24h00m of waiting
+unwait: 1.8ms instead of 24h00m, skipped 24h00m of waiting
 ```
 
 With Rust installed, `cargo install --git https://github.com/shubhonism/unwait` builds it from source.
@@ -43,18 +43,25 @@ Each suite ran three times with and three times without unwait, and every test g
 
 | Tests of | Tests | Normal | With unwait |
 |---|--:|--:|--:|
-TABLE
+| [robfig/cron](https://github.com/robfig/cron) | 75 | 38.9 s | **0.07 s** |
+| [go-retryablehttp](https://github.com/hashicorp/go-retryablehttp) | 75 | 22.6 s | **1.5 s** |
+| [gocron](https://github.com/go-co-op/gocron) | 689 | 65.5 s | **11.4 s** |
+| CPython's `selectors` | 121 | 14.4 s | **0.4 s** |
+| CPython's `queue` | 164 | 7.5 s | **1.0 s** |
+| CPython's `subprocess` | 354 | 14.9 s | **5.1 s** |
+| CPython's `threading` | 213 | 15.8 s | **5.6 s** |
 
 What is left is real work. gocron's tests, for example, have loops that keep checking the clock, and a CPU that is busy can't be skipped.
 
 `unwait --explain` shows who was waiting:
 
 ```
-unwait: 92ms instead of 39.0s, skipped 38.9s of waiting
+unwait: 75ms instead of 38.7s, skipped 38.6s of waiting
 
   skipped   times  waiting in          program
-    38.4s      82  event loop or poll  cron.test
-    385ms      44  sleep               cron.test
+    37.2s      84  event loop or poll  cron.test
+     1.0s      54  lock or condition   cron.test
+    420ms      48  sleep               cron.test
 ```
 
 ## Why not mock the clock?
@@ -78,7 +85,7 @@ Order is kept as well. If one thread sleeps for 2 seconds and another for 3, the
 
 To check this, CPython's and Go's own tests for threads, signals, sockets, processes and timers run under unwait with the same results as without. The [exceptions](docs/measurements.md#differences) are listed. A program that passes only because two things happen to take different amounts of real time can behave differently, like on any other machine.
 
-Programs that don't wait are hardly slowed down. In our measurements a Rust build took 1% longer, and starting a process took 0.3 ms more.
+Programs that don't wait are hardly slowed down. In our measurements a Rust build took 2% longer, and starting a process took 0.3 ms more.
 
 ## Limits
 
@@ -111,7 +118,7 @@ unwait traces the command with `ptrace`, like a debugger. A seccomp filter makes
 2. When all threads of all processes are asleep, it checks that none was switched in between two looks, and that no answer from outside is due.
 3. It adds the time until the first deadline to an offset, interrupts that one wait, and makes it return what it returns after a timeout.
 
-Programs don't ask the kernel for the time. They call a function in the vDSO, a small library the kernel puts into every process. That is why tools based on `LD_PRELOAD` miss static binaries and Go. Right after a program is loaded, unwait points the symbols of that library at 300 bytes of its own, which call the original function and add the offset. Reading the clock takes about 2 ns longer.
+Programs don't ask the kernel for the time. They call a function in the vDSO, a small library the kernel puts into every process. That is why tools based on `LD_PRELOAD` miss static binaries and Go. Right after a program is loaded, unwait points the symbols of that library at 275 bytes of its own, which call the original function and add the offset. Reading the clock takes about 2 ns longer.
 
 More in [docs/how-it-works.md](docs/how-it-works.md).
 
