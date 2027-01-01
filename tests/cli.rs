@@ -788,3 +788,13 @@ fn ends_on_request() {
     let out = child.wait_with_output().unwrap();
     assert_eq!((stdout(&out).as_str(), out.status.code()), ("stopping", Some(9)));
 }
+
+/// Docker's small `timeout` starts us as the parent of its own helper.
+#[test]
+fn does_not_wait_for_children_it_did_not_start() {
+    let start = Instant::now();
+    let script = format!("sleep 5 >/dev/null 2>&1 & exec {UNWAIT} sleep 1d");
+    let out = Command::new("sh").args(["-c", &script]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(start.elapsed() < 2 * SEC, "took {:?}", start.elapsed());
+}

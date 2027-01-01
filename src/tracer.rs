@@ -508,7 +508,7 @@ impl Tracer {
             return;
         }
         // The news of its start can come after the news of its end.
-        if status_field(tid, "TracerPid:") != Some(std::process::id() as u64) {
+        if !is_ours(tid) {
             return;
         }
         let Some(tgid) = status_field(tid, "Tgid:") else { return };
@@ -972,7 +972,12 @@ impl Tracer {
         for pid in pids {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        while let Ok(Some(_)) = sys::wait_any(0) {}
+        // We may have children that we don't trace, if whoever started us had
+        // some before exec. Don't wait for those.
+        while self.threads.keys().any(|&tid| is_ours(tid)) {
+            while let Ok(Some(_)) = sys::wait_any(libc::WNOHANG) {}
+            wait_for_child(NS / 100);
+        }
     }
 }
 
@@ -998,6 +1003,11 @@ fn glance(tid: Pid) -> Option<Glance> {
         ended: matches!(state, b'Z' | b'X'),
         switches: count("voluntary_ctxt_switches:")? + count("nonvoluntary_ctxt_switches:")?,
     })
+}
+
+/// Whether we trace this thread and have not collected its exit.
+fn is_ours(tid: Pid) -> bool {
+    status_field(tid, "TracerPid:") == Some(std::process::id() as u64)
 }
 
 fn status_field(pid: Pid, name: &str) -> Option<u64> {
