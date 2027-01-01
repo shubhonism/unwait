@@ -84,6 +84,8 @@ probes! {
     locks_stay_locked
     stopped_child
     killed_child
+    child_killed_at_birth
+    program_killed_at_start
     main_thread_ends_first
     invalid_calls_still_fail
 }
@@ -609,6 +611,35 @@ mod probes {
             child.kill().unwrap();
             lasts(Duration::ZERO, || child.wait().unwrap());
         }
+    }
+
+    /// The news of its end can overtake the news of its start.
+    pub fn child_killed_at_birth() {
+        for _ in 0..500 {
+            unsafe {
+                let pid = check(libc::fork());
+                if pid == 0 {
+                    libc::pause();
+                }
+                check(libc::kill(pid, libc::SIGKILL));
+                assert_eq!(libc::waitpid(pid, null_mut(), 0), pid);
+            }
+        }
+        lasts(100 * SEC, || thread::sleep(100 * SEC));
+    }
+
+    /// Killed while its clock is being set up.
+    pub fn program_killed_at_start() {
+        for i in 0..300 {
+            let mut child = Command::new("/bin/sleep").arg("1000").spawn().unwrap();
+            thread::yield_now();
+            for _ in 0..i * 20 {
+                std::hint::spin_loop();
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        lasts(100 * SEC, || thread::sleep(100 * SEC));
     }
 
     pub fn main_thread_ends_first() {

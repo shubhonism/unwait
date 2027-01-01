@@ -5,7 +5,7 @@
 //! threads are asleep, nothing can happen until the first of those times, so the
 //! clock jumps there and that wait returns as if the time had passed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::time::Duration;
 
@@ -119,13 +119,19 @@ struct Glance {
     switches: u64,
 }
 
+/// What happened to a thread while we ran a system call in it.
+#[derive(Default)]
+struct Meanwhile {
+    signals: Vec<i32>,
+    /// Its exit status. The main loop has to hear of it.
+    end: Option<i32>,
+}
+
 pub struct Tracer {
     root: Pid,
     options: Options,
     threads: HashMap<Pid, Thread>,
     processes: HashMap<Pid, Process>,
-    /// New threads that stopped before we heard of them from their parent.
-    unclaimed: HashSet<Pid>,
     /// Program time minus real time, in nanoseconds.
     offset: i64,
     /// Each jump as (real time of day, offset from then on), oldest first.
@@ -135,6 +141,8 @@ pub struct Tracer {
     /// The thread that was awake at the last look, to find it again quickly.
     last_awake: Option<Pid>,
     outside: Outside,
+    /// Threads that ended while we ran a system call in them.
+    ends: Vec<(Pid, i32)>,
     outcome: Outcome,
 }
 
@@ -147,13 +155,13 @@ impl Tracer {
             options,
             threads: HashMap::new(),
             processes: HashMap::new(),
-            unclaimed: HashSet::new(),
             offset: 0,
             jumps: vec![],
             free_slots: vec![],
             next_slot: 0,
             last_awake: None,
             outside,
+            ends: vec![],
             outcome: Outcome { code: 1, skipped: 0, causes: BTreeMap::new(), leftover: 0, notes: vec![] },
         };
         tracer.threads.insert(root, Thread { tgid: root, ..Thread::default() });
@@ -166,7 +174,7 @@ impl Tracer {
         let mut pause = FIRST_LOOK;
         loop {
             let mut busy = false;
-            while let Some((pid, status)) = sys::wait_any(libc::WNOHANG)? {
+            while let Some((pid, status)) = self.news()? {
                 busy = true;
                 if self.handle(pid, status) {
                     self.finish();
@@ -197,6 +205,13 @@ impl Tracer {
             if next.is_some() && self.try_jump() {
                 pause = FIRST_LOOK;
             }
+        }
+    }
+
+    fn news(&mut self) -> io::Result<Option<(Pid, i32)>> {
+        match self.ends.pop() {
+            Some(end) => Ok(Some(end)),
+            None => sys::wait_any(libc::WNOHANG),
         }
     }
 
@@ -456,7 +471,10 @@ impl Tracer {
             return false;
         }
         if !self.threads.contains_key(&pid) {
-            self.unclaimed.insert(pid);
+            // New, and seen before its parent told us. The parent may even have
+            // been killed before it could, so don't wait for that.
+            self.adopt(pid);
+            sys::cont(pid, 0);
             return false;
         }
         let sig = libc::WSTOPSIG(status);
@@ -468,7 +486,7 @@ impl Tracer {
         match event {
             libc::PTRACE_EVENT_SECCOMP => self.on_call(pid),
             libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK | libc::PTRACE_EVENT_CLONE => {
-                self.adopt(pid, sys::event_msg(pid) as Pid);
+                self.adopt(sys::event_msg(pid) as Pid);
                 sys::cont(pid, 0);
             }
             libc::PTRACE_EVENT_EXEC => {
@@ -484,21 +502,23 @@ impl Tracer {
         false
     }
 
-    fn adopt(&mut self, parent: Pid, child: Pid) {
-        let parent_tgid = self.threads[&parent].tgid;
-        let tgid = status_field(child, "Tgid:").unwrap_or(child as u64) as Pid;
-        self.threads.insert(child, Thread { tgid, ..Thread::default() });
-        if tgid != parent_tgid && !self.processes.contains_key(&tgid) {
-            let page = self.processes.get(&parent_tgid).and_then(|p| p.page);
-            self.processes.insert(tgid, Process { page, ..Process::default() });
+    /// Start to keep track of a new thread, unless we do already.
+    fn adopt(&mut self, tid: Pid) {
+        if self.threads.contains_key(&tid) {
+            return;
         }
-        if self.unclaimed.remove(&child) {
-            sys::cont(child, 0);
+        // The news of its start can come after the news of its end.
+        if status_field(tid, "TracerPid:") != Some(std::process::id() as u64) {
+            return;
         }
+        let Some(tgid) = status_field(tid, "Tgid:") else { return };
+        let tgid = tgid as Pid;
+        self.threads.insert(tid, Thread { tgid, ..Thread::default() });
+        // A new process has a copy of its parent's memory, with our page in it.
+        self.processes.entry(tgid).or_insert_with(|| Process { page: vdso::find(tgid), ..Process::default() });
     }
 
     fn remove_thread(&mut self, tid: Pid) {
-        self.unclaimed.remove(&tid);
         let Some(thread) = self.threads.remove(&tid) else { return };
         self.free_slots.extend(thread.slot);
         if !self.threads.values().any(|t| t.tgid == thread.tgid) {
@@ -525,14 +545,17 @@ impl Tracer {
     /// The new program is loaded and has not run yet.
     fn on_exec(&mut self, pid: Pid) {
         let offset = self.offset;
-        let set_up = || -> io::Result<Option<Page>> {
+        let mut meanwhile = Meanwhile::default();
+        let mut set_up = || -> io::Result<Option<Page>> {
             let regs = sys::get_regs(pid)?;
             if regs.cs != 0x33 {
                 return Ok(None);
             }
-            map_page(pid, &regs, offset).map(Some)
+            map_page(pid, &regs, offset, &mut meanwhile).map(Some)
         };
-        match set_up() {
+        let page = set_up();
+        self.ends.extend(meanwhile.end.map(|status| (pid, status)));
+        match page {
             Ok(Some(page)) => self.processes.get_mut(&pid).unwrap().page = Some(page),
             Ok(None) => self.note(format!("{} is a 32-bit program, so time ran normally", command_line(pid))),
             // Killed before it could start.
@@ -880,7 +903,7 @@ impl Tracer {
     fn run_errands(&mut self, tid: Pid, regs: Regs, errands: Vec<Errand>) -> i32 {
         let thread = &self.threads[&tid];
         let Some(page) = self.processes.get(&thread.tgid).and_then(|p| p.page) else { return 0 };
-        let mut pending = vec![];
+        let mut meanwhile = Meanwhile::default();
         for errand in errands {
             let (nr, id, interval) = match errand {
                 Errand::Posix { id, interval } => (libc::SYS_timer_settime, id, interval),
@@ -890,10 +913,12 @@ impl Tracer {
             let Some(at) = self.write_slot(tid, &page, &spec) else { continue };
             // The filter would stop this call again, which is harmless but slow
             // to sort out, so run_call lets that stop pass.
-            let _ = run_call(tid, &regs, page.syscall_insn(), nr, [id as u64, 0, at, 0, 0, 0], &mut pending);
+            let _ = run_call(tid, &regs, page.syscall_insn(), nr, [id as u64, 0, at, 0, 0, 0], &mut meanwhile);
             let slot = self.threads.get_mut(&tid).unwrap().slot.take();
             self.free_slots.extend(slot);
         }
+        self.ends.extend(meanwhile.end.map(|status| (tid, status)));
+        let pending = meanwhile.signals;
         let mut regs = regs;
         if pending.is_empty() {
             self.hide_interruption(tid, &mut regs);
@@ -943,7 +968,7 @@ impl Tracer {
     /// system calls anymore, so they can't outlive it.
     fn finish(&mut self) {
         self.outcome.leftover = self.processes.len();
-        let pids: Vec<Pid> = self.processes.keys().chain(&self.unclaimed).copied().collect();
+        let pids: Vec<Pid> = self.processes.keys().copied().collect();
         for pid in pids {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
@@ -1036,7 +1061,7 @@ fn was_interrupted(regs: &Regs) -> bool {
 }
 
 /// Map our page into a program that has just been loaded.
-fn map_page(pid: Pid, regs: &Regs, offset: i64) -> io::Result<Page> {
+fn map_page(pid: Pid, regs: &Regs, offset: i64, meanwhile: &mut Meanwhile) -> io::Result<Page> {
     // There is no code of ours in there yet, so borrow the entry point.
     let mut original = [0u8; 8];
     sys::read_mem(pid, regs.rip, &mut original)?;
@@ -1051,13 +1076,12 @@ fn map_page(pid: Pid, regs: &Regs, offset: i64) -> io::Result<Page> {
         u64::MAX,
         0,
     ];
-    let mut signals = vec![];
-    let base = run_call(pid, regs, regs.rip, libc::SYS_mmap, args, &mut signals);
+    let base = run_call(pid, regs, regs.rip, libc::SYS_mmap, args, meanwhile);
     sys::poke_mem(pid, regs.rip, &original)?;
     let mut clean = *regs;
     clean.orig_rax = u64::MAX;
     sys::set_regs(pid, &clean)?;
-    for sig in signals {
+    for sig in meanwhile.signals.drain(..) {
         unsafe { libc::kill(pid, sig) };
     }
     vdso::redirect(pid, base? as u64, offset)
@@ -1066,7 +1090,7 @@ fn map_page(pid: Pid, regs: &Regs, offset: i64) -> io::Result<Page> {
 /// Run one system call in a stopped thread. `at` must hold `syscall; int3`.
 /// Afterwards the thread is stopped again, with changed registers. Signals that
 /// arrive meanwhile go to `signals`.
-fn run_call(tid: Pid, regs: &Regs, at: u64, nr: i64, args: [u64; 6], signals: &mut Vec<i32>) -> io::Result<i64> {
+fn run_call(tid: Pid, regs: &Regs, at: u64, nr: i64, args: [u64; 6], meanwhile: &mut Meanwhile) -> io::Result<i64> {
     let mut call = *regs;
     call.rip = at;
     call.rax = nr as u64;
@@ -1079,14 +1103,15 @@ fn run_call(tid: Pid, regs: &Regs, at: u64, nr: i64, args: [u64; 6], signals: &m
         sys::cont(tid, 0);
         let Some((_, status)) = sys::wait_for(tid, 0)? else { continue };
         if !libc::WIFSTOPPED(status) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            meanwhile.end = Some(status);
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
         }
         match (status >> 16, libc::WSTOPSIG(status)) {
             (0, libc::SIGTRAP) => {
                 let result = sys::get_regs(tid)?.rax as i64;
                 return if result < 0 { Err(io::Error::from_raw_os_error(-result as i32)) } else { Ok(result) };
             }
-            (0, sig) => signals.push(sig),
+            (0, sig) => meanwhile.signals.push(sig),
             _ => {}
         }
     }

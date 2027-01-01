@@ -195,6 +195,24 @@ pub fn redirect(pid: Pid, base: u64, offset: i64) -> io::Result<Page> {
     Ok(page)
 }
 
+/// Find our page in a process that got it from its parent.
+pub fn find(pid: Pid) -> Option<Page> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let mut page = Page::default();
+    for line in maps.lines() {
+        let mut words = line.split_whitespace();
+        let (from, to) = words.next()?.split_once('-')?;
+        let range = (u64::from_str_radix(from, 16).ok()?, u64::from_str_radix(to, 16).ok()?);
+        let access = words.next()?;
+        match words.nth(3) {
+            Some("[vdso]") => page.vdso = range,
+            None if access == "r-xp" && range.1 - range.0 == MAP_SIZE => page.base = range.0,
+            _ => {}
+        }
+    }
+    (page.base != 0).then_some(page)
+}
+
 fn vdso_address(pid: Pid) -> io::Result<Option<u64>> {
     const AT_SYSINFO_EHDR: u64 = 33;
     let auxv = std::fs::read(format!("/proc/{pid}/auxv"))?;
