@@ -114,6 +114,8 @@ enum Event {
 
 struct Glance {
     asleep: bool,
+    /// Ended, with a parent that we have not told yet.
+    ended: bool,
     switches: u64,
 }
 
@@ -290,7 +292,7 @@ impl Tracer {
     fn look(&mut self) -> Option<Vec<(Pid, u64)>> {
         if let Some(tid) = self.last_awake {
             let suspended = self.threads.get(&tid).map_or(true, |t| t.suspended);
-            if !suspended && glance(tid).is_some_and(|g| !g.asleep) {
+            if !suspended && glance(tid).is_some_and(|g| !g.asleep && !g.ended) {
                 return None;
             }
         }
@@ -302,6 +304,9 @@ impl Tracer {
             // A 32-bit program has no page and keeps real time.
             let ready = self.processes.get(&thread.tgid).is_some_and(|p| p.page.is_some());
             match glance(tid) {
+                // The main thread of a process may end before the others do. Any
+                // other thread in this state is news that someone may wait for.
+                Some(g) if g.ended && self.threads.iter().any(|(&t, o)| o.tgid == tid && t != tid) => {}
                 Some(g) if g.asleep && ready && !thread.ending && thread.errands.is_empty() => {
                     seen.push((tid, g.switches))
                 }
@@ -321,7 +326,9 @@ impl Tracer {
     fn forget_finished(&mut self) {
         for (&tid, thread) in &mut self.threads {
             if let Some(wait) = &thread.wait {
-                if !blocked_in(tid).is_some_and(|(nr, args)| is_same(wait, nr, &args)) {
+                // Without an answer the thread has just been woken. We don't know
+                // yet what it does, and the next look will see that it ran.
+                if blocked_in(tid).is_some_and(|(nr, args)| !is_same(wait, nr, &args)) {
                     thread.wait = None;
                 }
             }
@@ -962,8 +969,8 @@ fn glance(tid: Pid) -> Option<Glance> {
     let state = field("State:")?.as_bytes().first().copied()?;
     let count = |name| field(name).and_then(|v| v.parse::<u64>().ok());
     Some(Glance {
-        // A zombie main thread whose other threads live on is not in the way.
-        asleep: matches!(state, b'S' | b'Z' | b'X'),
+        asleep: state == b'S',
+        ended: matches!(state, b'Z' | b'X'),
         switches: count("voluntary_ctxt_switches:")? + count("nonvoluntary_ctxt_switches:")?,
     })
 }
@@ -1003,7 +1010,7 @@ fn command_line(pid: Pid) -> String {
     let mut line = program.rsplit('/').next().unwrap_or_default().to_string();
     for word in words {
         line.push(' ');
-        line.push_str(word.lines().next().unwrap_or_default());
+        line.push_str(word.trim_start().lines().next().unwrap_or_default());
         if line.chars().count() > 48 {
             return line.chars().take(47).chain(['…']).collect();
         }

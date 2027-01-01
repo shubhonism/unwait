@@ -83,6 +83,8 @@ probes! {
     timers_with_many_signals
     locks_stay_locked
     stopped_child
+    killed_child
+    main_thread_ends_first
     invalid_calls_still_fail
 }
 
@@ -219,7 +221,7 @@ mod probes {
             *other.0.lock().unwrap() = true;
             other.1.notify_all();
         });
-        let (guard, result) = lasts(20 * SEC, || pair.1.wait_timeout(guard, 90 * SEC).unwrap());
+        let (guard, result) = ends_in(20 * SEC, || pair.1.wait_timeout(guard, 90 * SEC).unwrap());
         assert!(*guard && !result.timed_out());
     }
 
@@ -593,6 +595,30 @@ mod probes {
         assert!(child.try_wait().unwrap().is_none(), "ended while it was stopped");
         check(unsafe { libc::kill(pid, libc::SIGCONT) });
         assert!(lasts(Duration::ZERO, || child.wait().unwrap()).success());
+    }
+
+    /// Between the death of a process and the moment its parent hears of it,
+    /// everything else may be asleep. That is not the time to jump.
+    pub fn killed_child() {
+        thread::spawn(|| loop {
+            thread::sleep(50 * SEC);
+        });
+        for _ in 0..100 {
+            let mut child = Command::new("sleep").arg("20").spawn().unwrap();
+            thread::sleep(SEC / 10);
+            child.kill().unwrap();
+            lasts(Duration::ZERO, || child.wait().unwrap());
+        }
+    }
+
+    pub fn main_thread_ends_first() {
+        thread::spawn(|| {
+            lasts(100 * SEC, || thread::sleep(100 * SEC));
+            std::process::exit(0);
+        });
+        unsafe {
+            libc::syscall(libc::SYS_exit, 0);
+        }
     }
 
     pub fn invalid_calls_still_fail() {

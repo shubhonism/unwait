@@ -1,0 +1,32 @@
+name: Install unwait
+description: Run any command without the waiting. Skips sleeps, timeouts and timers in any program.
+branding:
+  icon: fast-forward
+  color: orange
+
+inputs:
+  version:
+    description: A release, like v0.1.0. The newest one if left out.
+    default: latest
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ "$(uname -sm)" != "Linux x86_64" ]; then
+          echo "::error::unwait runs on 64-bit x86 Linux only"
+          exit 1
+        fi
+        releases=https://github.com/shubhonism/unwait/releases
+        if [ "$VERSION" = latest ]; then from=$releases/latest/download; else from=$releases/download/$VERSION; fi
+        dir=$(mktemp -d)
+        cd "$dir"
+        curl -fsSLO --retry 3 "$from/unwait-x86_64-linux"
+        curl -fsSLO --retry 3 "$from/unwait-x86_64-linux.sha256"
+        sha256sum -c unwait-x86_64-linux.sha256
+        install -Dm755 unwait-x86_64-linux bin/unwait
+        echo "$dir/bin" >> "$GITHUB_PATH"

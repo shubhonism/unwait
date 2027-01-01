@@ -105,17 +105,17 @@ pub fn name(nr: i64) -> &'static str {
     }
 }
 
-/// Nanoseconds as people write them.
+/// Nanoseconds as people write them, rounded to what matters.
 pub fn human(ns: i64) -> String {
-    let s = ns as f64 / NS as f64;
-    let whole = ns / NS;
-    match whole {
-        0 if ns < 10_000_000 => format!("{:.1}ms", s * 1e3),
-        0 => format!("{:.0}ms", s * 1e3),
-        1..=119 => format!("{s:.1}s"),
-        120..=7199 => format!("{}m{:02}s", whole / 60, whole % 60),
-        7200..=172_799 => format!("{}h{:02}m", whole / 3600, whole / 60 % 60),
-        _ => format!("{}d{:02}h", whole / 86400, whole / 3600 % 24),
+    let seconds = ns as f64 / NS as f64;
+    let (s, m, h) = ((ns + NS / 2) / NS, (ns + 30 * NS) / (60 * NS), (ns + 1800 * NS) / (3600 * NS));
+    match s {
+        _ if ns < NS / 100 => format!("{:.1}ms", seconds * 1e3),
+        _ if ns < NS => format!("{:.0}ms", seconds * 1e3),
+        0..=119 => format!("{seconds:.1}s"),
+        120..=7199 => format!("{}m{:02}s", s / 60, s % 60),
+        7200..=172_799 => format!("{}h{:02}m", m / 60, m % 60),
+        _ => format!("{}d{:02}h", h / 24, h % 24),
     }
 }
 
@@ -170,6 +170,7 @@ mod tests {
             (1_500_000, "1.5ms"),
             (250_000_000, "250ms"),
             (38 * NS + NS / 5, "38.2s"),
+            (86_400 * NS - 5_000_000, "24h00m"),
             (150 * NS, "2m30s"),
             (86_400 * NS, "24h00m"),
             (400 * 86_400 * NS, "400d00h"),

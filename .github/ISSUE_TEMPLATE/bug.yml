@@ -1,0 +1,17 @@
+name: A command behaves differently under unwait
+description: It fails, hangs, or is not any faster
+body:
+  - type: textarea
+    attributes:
+      label: Command and what happened
+      description: Ideally one that others can run. Please include the output of `unwait --explain`.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: System
+      description: Output of `uname -rm`, and whether it runs in a container
+  - type: input
+    attributes:
+      label: Version
+      description: Output of `unwait --version`

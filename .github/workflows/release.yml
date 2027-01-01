@@ -1,0 +1,26 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  binary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: The tag must match the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test --release
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - run: |
+          cp target/x86_64-unknown-linux-musl/release/unwait unwait-x86_64-linux
+          sha256sum unwait-x86_64-linux > unwait-x86_64-linux.sha256
+      - run: gh release create "$GITHUB_REF_NAME" unwait-x86_64-linux unwait-x86_64-linux.sha256 --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
