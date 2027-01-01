@@ -1172,6 +1172,11 @@ mod tests {
         assert!(glance(tid).unwrap().asleep);
         assert_eq!(blocked_in(tid).unwrap().0, libc::SYS_clock_nanosleep);
         handle.join().unwrap();
-        assert!(glance(tid).is_none());
+        // The kernel lists a thread for a moment after `join` returns.
+        let gone = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            glance(tid).is_none()
+        });
+        assert!(gone);
     }
 }
